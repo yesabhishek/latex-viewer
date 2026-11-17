@@ -51,8 +51,10 @@ Open http://localhost:3000. On macOS and Windows, `npm install` brings in a Tect
 
 - `src/app/api/compile/route.ts` accepts `POST` with `{ "source": "..." }` (or a plain text body) and returns `application/pdf`. Failures return JSON with `error` and `log`.
 - `src/lib/server/tectonic.ts` runs Tectonic in a temporary folder, removes it afterwards, and keeps a small in-memory cache of recent PDFs.
-- `src/lib/server/shims.ts` rewrites a few Overleaf and pdfTeX conventions, such as `fontawesome5` and `glyphtounicode`, without shifting line numbers in error messages.
+- `src/lib/server/shims.ts` rewrites a few Overleaf and pdfTeX conventions, such as `fontawesome5`, `glyphtounicode`, and the biblatex `biber` backend (mapped onto the bundled `bibtex`), without shifting line numbers in error messages.
+- `src/lib/server/guard.ts` rejects documents that read files by absolute path or parent-directory traversal (`\input{/etc/passwd}`, `\input{../x}`) before Tectonic runs. The viewer only ever compiles one self-contained document, so those references can only probe the server. Tectonic runs with `--untrusted`, which also disables shell-escape and `\write18` (so `minted` is unavailable; use `listings`).
 - Nothing is stored on the server. Your source is saved only in this browser's local storage.
+- `next.config.ts` sends a Content-Security-Policy and other hardening headers on every response, and the compile route blocks cross-site callers and limits concurrent builds.
 
 ## Deploy on Vercel
 

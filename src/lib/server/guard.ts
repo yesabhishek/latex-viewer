@@ -8,8 +8,11 @@
 const MESSAGE =
   "This document tries to read files outside the compile sandbox (absolute or parent paths) or uses character-code tricks that can hide such paths. Remove them and try again.";
 
-// Primitives that can only be used to conceal a file name from the checks below.
-const OBFUSCATION = /\\(?:catcode|lccode|uccode|sfcode|scantokens|Ucharcat|Uchar|endlinechar|csname|pdfescapestring|expanded)\b|\^\^/;
+// Primitives that re-tokenize or character-encode text, which can reconstruct a file name that
+// slips past the checks below. Only strong obfuscation signals are listed here: \csname and
+// \catcode are common in legitimate resume and paper preambles, and an obfuscated name placed
+// inside an actual read command is already rejected by the per-command argument check.
+const OBFUSCATION = /\\(?:scantokens|Ucharcat|Uchar|endlinechar|pdfescapestring)\b|\^\^/;
 
 // A file name argument that starts at the filesystem root or the home directory.
 const ABSOLUTE_IN_ARGUMENT = /[{=\[,(]\s*(?:~\/|\/[A-Za-z0-9_.~-])/;

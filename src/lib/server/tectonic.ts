@@ -158,7 +158,7 @@ async function runCompile(compilerSource: string): Promise<CompileResult> {
         ok: false,
         status: 422,
         error: "LaTeX compilation failed.",
-        log: compactLog(result.stderr || result.stdout || result.error || ""),
+        log: withHint(compactLog(result.stderr || result.stdout || result.error || "")),
       };
     }
 
@@ -179,7 +179,9 @@ function runTectonic(tectonicPath: string, texPath: string, outDir: string) {
   return new Promise<{ code: number; timedOut: boolean; stdout: string; stderr: string; error?: string }>((resolve) => {
     const child = execFile(
       tectonicPath,
-      [texPath, "--outdir", outDir, "--untrusted", "--reruns", "1", "--chatter", "minimal"],
+      // No forced --reruns: Tectonic reruns adaptively, so simple documents (resumes) finish in
+      // one pass while cross-references still resolve. --untrusted keeps shell-escape/\write18 off.
+      [texPath, "--outdir", outDir, "--untrusted", "--chatter", "minimal"],
       {
         cwd: outDir,
         env: compilerEnv,
@@ -263,4 +265,15 @@ function compactLog(log: string) {
     .slice(-80)
     .join("\n")
     .trim();
+}
+
+// Explain the two features this hosted compiler cannot offer, since their raw errors are opaque.
+function withHint(log: string) {
+  if (/shell-?escape|\\write18|package minted error/i.test(log)) {
+    return `${log}\n\nNote: shell-escape is disabled for security, so packages that run external programs (such as minted) cannot be used. Use the listings package for code instead.`.trim();
+  }
+  if (/running external tool biber|\bbiber\b/i.test(log)) {
+    return `${log}\n\nNote: the biber backend is unavailable. Switch biblatex to backend=bibtex, or use classic \\bibliography with bibtex.`.trim();
+  }
+  return log;
 }

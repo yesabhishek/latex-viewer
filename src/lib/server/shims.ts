@@ -57,6 +57,9 @@ export function normalizeSourceForCompiler(source: string) {
     .replace(/\\faIcon\{([^}]+)}/g, (match, name: string) => iconAliases[name.trim().toLowerCase()] ?? match)
     .replace(/\\usepackage(?:\[[^\]]*])?\{fontawesome5}/g, (match) => keepLines(match, fontAwesomeShim))
     .replace(/\\usepackage(?:\[[^\]]*])?\{helvet}/g, (match) => keepLines(match, String.raw`\usepackage{tgheros}`))
+    // The hosted compiler has no biber binary, but it ships an internal bibtex. Map the modern
+    // biblatex default onto bibtex so research-paper templates still produce a bibliography.
+    .replace(/\bbackend\s*=\s*biber\b/g, "backend=bibtex")
     .replace(/^[ \t]*\\input\{glyphtounicode}[ \t]*$/gm, "")
     .replace(/^[ \t]*\\pdfgentounicode[ \t]*=[ \t]*1[ \t]*$/gm, "");
 }
