@@ -10,3 +10,7 @@ next-env.d.ts
 .env.*
 vendor/bin
 vendor/lib
+
+# Generated at deploy time by scripts/warm-tectonic-cache.mjs
+public/starter.pdf
+.gstack/

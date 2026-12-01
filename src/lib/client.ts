@@ -95,3 +95,39 @@ export function createStore<T>(initial: T) {
     },
   };
 }
+
+// Recent PDFs survive a reload in Cache Storage, so reopening the app with the same source
+// shows the last build without asking the server to compile it again.
+const BUILD_STORE = "lv-builds-v1";
+const STORED_BUILDS = 4;
+
+function buildUrl(hash: string) {
+  return `/__builds/${hash}.pdf`;
+}
+
+export async function loadStoredBuild(hash: string): Promise<Blob | null> {
+  try {
+    if (typeof caches === "undefined") {
+      return null;
+    }
+    const response = await (await caches.open(BUILD_STORE)).match(buildUrl(hash));
+    return response ? await response.blob() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function storeBuild(hash: string, blob: Blob) {
+  try {
+    if (typeof caches === "undefined") {
+      return;
+    }
+    const cache = await caches.open(BUILD_STORE);
+    await cache.put(buildUrl(hash), new Response(blob, { headers: { "Content-Type": "application/pdf" } }));
+    // Keys come back in insertion order, so the oldest builds are first.
+    const keys = await cache.keys();
+    await Promise.all(keys.slice(0, Math.max(0, keys.length - STORED_BUILDS)).map((key) => cache.delete(key)));
+  } catch {
+    // Storage is an optimization; quota or privacy-mode errors are fine to ignore.
+  }
+}

@@ -12,7 +12,9 @@ import { findUnsafeFileAccess } from "./guard";
 import { normalizeSourceForCompiler } from "./shims";
 
 const MAX_SOURCE_BYTES = 512 * 1024;
-const COMPILE_TIMEOUT_MS = 55_000;
+// Every second here is billed CPU. A real document finishes in a few seconds once the package
+// cache is warm, so anything this slow is almost always a runaway macro loop.
+const COMPILE_TIMEOUT_MS = 25_000;
 const CACHE_MAX_ENTRIES = 24;
 const CACHE_MAX_BYTES = 48 * 1024 * 1024;
 
@@ -20,10 +22,16 @@ export type CompileResult =
   | { ok: true; pdf: Buffer; cached: boolean }
   | { ok: false; status: number; error: string; log?: string };
 
+const CANCELLED: CompileResult = { ok: false, status: 499, error: "Compilation was cancelled." };
+
 // Warm instances keep recent PDFs so repeated or reverted sources return instantly.
 const pdfCache = new Map<string, Buffer>();
 let pdfCacheBytes = 0;
-const inflight = new Map<string, Promise<CompileResult>>();
+
+// Identical sources share one compile. The compiler is killed once every request waiting on it
+// has gone away, so a build the editor already replaced stops burning CPU.
+type Job = { key: string; promise: Promise<CompileResult>; controller: AbortController; waiters: number };
+const inflight = new Map<string, Job>();
 
 // Tectonic downloads its package bundle on first use. Until one compile has finished, run them
 // one at a time so concurrent cold starts do not race on the shared cache.
@@ -70,7 +78,7 @@ function seedCompilerCache() {
   return cacheSeed;
 }
 
-export async function compileLatex(source: string): Promise<CompileResult> {
+export async function compileLatex(source: string, signal?: AbortSignal): Promise<CompileResult> {
   if (!source.trim()) {
     return { ok: false, status: 400, error: "No LaTeX source was provided." };
   }
@@ -94,32 +102,75 @@ export async function compileLatex(source: string): Promise<CompileResult> {
     return { ok: true, pdf: cached, cached: true };
   }
 
-  const pending = inflight.get(key);
-  if (pending) {
-    return pending;
+  if (signal?.aborted) {
+    return CANCELLED;
   }
 
-  const job = runSerializedUntilWarm(compilerSource).then((result) => {
-    if (result.ok) {
-      remember(key, result.pdf);
-    }
-    return result;
-  });
-
-  inflight.set(key, job);
-  try {
-    return await job;
-  } finally {
-    inflight.delete(key);
+  let job = inflight.get(key);
+  if (!job) {
+    const controller = new AbortController();
+    const created: Job = {
+      key,
+      controller,
+      waiters: 0,
+      promise: runSerializedUntilWarm(compilerSource, controller.signal)
+        .catch((error: unknown): CompileResult => ({
+          ok: false,
+          status: 500,
+          error: "Unable to compile LaTeX.",
+          log: error instanceof Error ? error.message : String(error),
+        }))
+        .then((result) => {
+          if (result.ok) {
+            remember(key, result.pdf);
+          }
+          return result;
+        })
+        .finally(() => {
+          if (inflight.get(key) === created) {
+            inflight.delete(key);
+          }
+        }),
+    };
+    job = created;
+    inflight.set(key, job);
   }
+
+  return waitFor(job, signal);
 }
 
-async function runSerializedUntilWarm(compilerSource: string) {
-  if (cacheWarm) {
-    return runCompile(compilerSource);
+function waitFor(job: Job, signal?: AbortSignal): Promise<CompileResult> {
+  job.waiters += 1;
+  if (!signal) {
+    // A caller that cannot cancel keeps the job alive for good.
+    return job.promise;
   }
 
-  const run = warmupQueue.then(() => runCompile(compilerSource));
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      job.waiters -= 1;
+      if (job.waiters === 0) {
+        if (inflight.get(job.key) === job) {
+          inflight.delete(job.key);
+        }
+        job.controller.abort();
+      }
+      resolve(CANCELLED);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    void job.promise.then((result) => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(result);
+    });
+  });
+}
+
+async function runSerializedUntilWarm(compilerSource: string, signal: AbortSignal) {
+  if (cacheWarm) {
+    return runCompile(compilerSource, signal);
+  }
+
+  const run = warmupQueue.then(() => runCompile(compilerSource, signal));
   warmupQueue = run.catch(() => undefined);
   const result = await run;
   if (result.ok || result.status === 422) {
@@ -128,13 +179,20 @@ async function runSerializedUntilWarm(compilerSource: string) {
   return result;
 }
 
-async function runCompile(compilerSource: string): Promise<CompileResult> {
+async function runCompile(compilerSource: string, signal: AbortSignal): Promise<CompileResult> {
+  if (signal.aborted) {
+    return CANCELLED;
+  }
+
   const tectonicPath = resolveTectonicPath();
   if (!tectonicPath) {
     return { ok: false, status: 500, error: "Tectonic compiler binary is not available." };
   }
 
   await seedCompilerCache();
+  if (signal.aborted) {
+    return CANCELLED;
+  }
 
   const jobDir = await mkdtemp(path.join(tmpdir(), "latex-viewer-"));
   const texPath = path.join(jobDir, "document.tex");
@@ -142,13 +200,17 @@ async function runCompile(compilerSource: string): Promise<CompileResult> {
 
   try {
     await writeFile(texPath, compilerSource, "utf8");
-    const result = await runTectonic(tectonicPath, texPath, jobDir);
+    const result = await runTectonic(tectonicPath, texPath, jobDir, signal);
+
+    if (signal.aborted) {
+      return CANCELLED;
+    }
 
     if (result.timedOut) {
       return {
         ok: false,
         status: 504,
-        error: "Compilation took longer than 55 seconds and was stopped.",
+        error: `Compilation took longer than ${COMPILE_TIMEOUT_MS / 1000} seconds and was stopped.`,
         log: compactLog(result.stderr || result.stdout || ""),
       };
     }
@@ -175,7 +237,7 @@ async function runCompile(compilerSource: string): Promise<CompileResult> {
   }
 }
 
-function runTectonic(tectonicPath: string, texPath: string, outDir: string) {
+function runTectonic(tectonicPath: string, texPath: string, outDir: string, signal: AbortSignal) {
   return new Promise<{ code: number; timedOut: boolean; stdout: string; stderr: string; error?: string }>((resolve) => {
     const child = execFile(
       tectonicPath,
@@ -187,6 +249,8 @@ function runTectonic(tectonicPath: string, texPath: string, outDir: string) {
         env: compilerEnv,
         maxBuffer: 4 * 1024 * 1024,
         timeout: COMPILE_TIMEOUT_MS,
+        killSignal: "SIGKILL",
+        signal,
       },
       (error, stdout, stderr) => {
         resolve({

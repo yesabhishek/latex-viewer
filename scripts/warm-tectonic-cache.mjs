@@ -2,14 +2,18 @@
 // files and the LaTeX format file are already cached when the compile function cold starts.
 // The cache lives in node_modules/.cache, which Vercel restores between builds, so only the
 // first build pays for the downloads. A failure here only costs speed, so it never fails the build.
+//
+// It also compiles the editor's starter document into public/starter.pdf. Every first visit
+// shows that document, so serving it as a static file keeps those visits off the compile function.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 const rootDir = process.cwd();
 const tectonicPath = process.env.TECTONIC_PATH ?? path.join(rootDir, "vendor", "bin", "tectonic");
 const cacheDir = path.join(rootDir, "node_modules", ".cache", "tectonic");
+const starterPdfPath = path.join(rootDir, "public", "starter.pdf");
 
 const documents = {
   article: String.raw`\documentclass[11pt]{article}
@@ -110,6 +114,16 @@ if (!existsSync(tectonicPath)) {
 const workDir = mkdtempSync(path.join(tmpdir(), "latex-viewer-warmup-"));
 const startedAt = Date.now();
 
+// A stale starter PDF must never be served for a changed starter, so start without one.
+rmSync(starterPdfPath, { force: true });
+try {
+  // Node strips the TypeScript types, so the starter text has a single source of truth.
+  const { starterLatex } = await import("../src/lib/latex.ts");
+  documents.starter = starterLatex;
+} catch (error) {
+  console.warn(`Could not load the starter document: ${error instanceof Error ? error.message : error}`);
+}
+
 for (const [name, source] of Object.entries(documents)) {
   const texPath = path.join(workDir, `${name}.tex`);
   writeFileSync(texPath, source);
@@ -120,6 +134,10 @@ for (const [name, source] of Object.entries(documents)) {
       timeout: 240_000,
     });
     console.log(`Warmed Tectonic cache with ${name}.tex`);
+    if (name === "starter") {
+      copyFileSync(path.join(workDir, "starter.pdf"), starterPdfPath);
+      console.log(`Wrote ${starterPdfPath}`);
+    }
   } catch (error) {
     console.warn(`Tectonic warm-up for ${name}.tex failed: ${error instanceof Error ? error.message : error}`);
   }

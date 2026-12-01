@@ -34,7 +34,16 @@ import { Wordmark } from "@/components/logo";
 import { loadPdfJs, PdfViewer } from "@/components/pdf-viewer";
 import { cursorStore, StatusBar, type BuildSummary } from "@/components/status-bar";
 import { Toaster, useToasts } from "@/components/toaster";
-import { copyText, downloadBlob, formatDuration, hashString, readStored, writeStored } from "@/lib/client";
+import {
+  copyText,
+  downloadBlob,
+  formatDuration,
+  hashString,
+  loadStoredBuild,
+  readStored,
+  storeBuild,
+  writeStored,
+} from "@/lib/client";
 import {
   countWords,
   extractCleanMarkdown,
@@ -59,7 +68,10 @@ const KEYS = {
 } as const;
 
 const DEFAULT_FILE = "document.tex";
-const COMPILE_DELAY_MS = 500;
+// Each build runs a full TeX compile on the server, so wait for a real pause in typing.
+const COMPILE_DELAY_MS = 1500;
+// The starter document is compiled at deploy time and served as a static file.
+const STARTER_PDF_URL = "/starter.pdf";
 const BUILD_CACHE_SIZE = 8;
 const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 const VIEWS: Array<{ id: View; label: string }> = [
@@ -67,6 +79,33 @@ const VIEWS: Array<{ id: View; label: string }> = [
   { id: "text", label: "Text" },
   { id: "markdown", label: "Markdown" },
 ];
+
+// Without \end{document} TeX can only fail, so auto compile waits until the document is whole.
+function isCompilable(source: string) {
+  return /\\end\s*\{document\}/.test(source);
+}
+
+async function requestPdf(source: string, signal: AbortSignal) {
+  if (source === starterLatex) {
+    const response = await fetch(STARTER_PDF_URL, { signal }).catch((error: unknown) => {
+      if (signal.aborted) {
+        throw error;
+      }
+      return null;
+    });
+    if (response?.ok && response.headers.get("content-type")?.includes("application/pdf")) {
+      return { response, cached: true, store: false };
+    }
+  }
+
+  const response = await fetch("/api/compile", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source }),
+    signal,
+  });
+  return { response, cached: response.headers.get("x-compile-cache") === "hit", store: true };
+}
 
 class CompileError extends Error {
   constructor(
@@ -91,6 +130,7 @@ export function Workbench() {
   const requestedHash = useRef("");
   const buildCache = useRef(new Map<string, Build>());
   const autoCompileRef = useRef(true);
+  const compileWhenVisible = useRef(false);
 
   const [fileName, setFileName] = useState(DEFAULT_FILE);
   const [view, setView] = useState<View>("pdf");
@@ -116,7 +156,7 @@ export function Workbench() {
     requestedHash.current = hash;
 
     const cached = buildCache.current.get(hash);
-    if (cached && !force) {
+    if (cached) {
       compileRun.current += 1;
       compileAbort.current?.abort();
       buildCache.current.delete(hash);
@@ -135,19 +175,21 @@ export function Workbench() {
     const startedAt = performance.now();
 
     try {
-      const response = await fetch("/api/compile", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ source }),
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        const body = (await response.json().catch(() => ({}))) as { error?: string; log?: string };
-        throw new CompileError(body.error ?? "LaTeX compilation failed.", body.log ?? "");
+      let blob = await loadStoredBuild(hash);
+      let fromCache = blob !== null;
+      if (!blob) {
+        const { response, cached: hit, store } = await requestPdf(source, controller.signal);
+        if (!response.ok) {
+          const body = (await response.json().catch(() => ({}))) as { error?: string; log?: string };
+          throw new CompileError(body.error ?? "LaTeX compilation failed.", body.log ?? "");
+        }
+        blob = await response.blob();
+        fromCache = hit;
+        if (store) {
+          void storeBuild(hash, blob);
+        }
       }
 
-      const blob = await response.blob();
       const data = await blob.arrayBuffer();
       if (run !== compileRun.current) {
         return;
@@ -158,7 +200,7 @@ export function Workbench() {
         data,
         hash,
         ms: performance.now() - startedAt,
-        cached: response.headers.get("x-compile-cache") === "hit",
+        cached: fromCache,
       };
       buildCache.current.set(hash, next);
       if (buildCache.current.size > BUILD_CACHE_SIZE) {
@@ -191,8 +233,15 @@ export function Workbench() {
       const source = editorRef.current?.getValue() ?? "";
       setSnapshot(source);
       writeStored(KEYS.source, source === starterLatex ? null : source);
-      if (autoCompileRef.current || force) {
-        void compile(source, force);
+      if (force) {
+        void compile(source, true);
+      } else if (autoCompileRef.current && isCompilable(source)) {
+        // A background tab compiles once when it is shown again, not on every change.
+        if (document.visibilityState === "hidden") {
+          compileWhenVisible.current = true;
+        } else {
+          void compile(source);
+        }
       }
     },
     [compile],
@@ -220,6 +269,17 @@ export function Workbench() {
     /* eslint-enable react-hooks/set-state-in-effect */
     flushSource(true);
     void loadPdfJs().catch(() => undefined);
+  }, [flushSource]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible" && compileWhenVisible.current) {
+        compileWhenVisible.current = false;
+        flushSource();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
   }, [flushSource]);
 
   useEffect(() => {

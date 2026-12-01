@@ -2,15 +2,24 @@ import { compileLatex } from "@/lib/server/tectonic";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+// The compiler stops itself at 25 s; this leaves room for a cold start without paying for a
+// minute of wall time when something hangs.
+export const maxDuration = 30;
 
 // Slightly above the 512 KB compiler limit so JSON escaping overhead does not reject valid sources.
 const MAX_BODY_BYTES = 1024 * 1024;
 
-// Compilation is CPU- and time-bound. Cap how many run at once on a warm instance so a burst of
-// requests fails fast with 503 instead of piling up and exhausting the function's memory or time.
-const MAX_CONCURRENT = 4;
+// Compilation is CPU-bound and a Hobby function has one vCPU, so parallel builds only slow each
+// other down while the instance bills wall time. Two at once is the useful ceiling; a burst beyond
+// that fails fast with 503 instead of piling up.
+const MAX_CONCURRENT = 2;
 let inFlight = 0;
+
+// Per-client budget. The editor sends at most one build per pause in typing, so a person stays
+// far below this; a script hammering the endpoint does not.
+const RATE_WINDOW_MS = 60_000;
+const RATE_LIMIT = 20;
+const recentByClient = new Map<string, number[]>();
 
 export async function POST(request: Request) {
   // Browsers tag cross-site requests; block them so another origin cannot use this as a free
@@ -20,6 +29,14 @@ export async function POST(request: Request) {
     return Response.json(
       { error: "Cross-site requests are not allowed." },
       { status: 403, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  const retryAfter = rateLimit(clientKey(request));
+  if (retryAfter > 0) {
+    return Response.json(
+      { error: "Too many compiles in a short time. Wait a few seconds and try again." },
+      { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": String(retryAfter) } },
     );
   }
 
@@ -41,7 +58,9 @@ export async function POST(request: Request) {
     }
     const source = readSource(body, request.headers.get("content-type") ?? "");
     const startedAt = performance.now();
-    const result = await compileLatex(source);
+    // The editor aborts a request when newer text replaces it; passing the signal lets the
+    // compiler be killed instead of finishing a PDF nobody will see.
+    const result = await compileLatex(source, request.signal);
     const duration = Math.round(performance.now() - startedAt);
 
     if (!result.ok) {
@@ -64,6 +83,32 @@ export async function POST(request: Request) {
   } finally {
     inFlight -= 1;
   }
+}
+
+function clientKey(request: Request) {
+  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  return forwarded || request.headers.get("x-real-ip") || "unknown";
+}
+
+// Sliding-window counter kept in memory. It is per instance, which is enough to stop one client
+// from monopolizing the instance that is serving it.
+function rateLimit(key: string) {
+  const now = Date.now();
+  const recent = (recentByClient.get(key) ?? []).filter((at) => now - at < RATE_WINDOW_MS);
+  if (recent.length >= RATE_LIMIT) {
+    recentByClient.set(key, recent);
+    return Math.ceil((RATE_WINDOW_MS - (now - recent[0])) / 1000);
+  }
+  recent.push(now);
+  recentByClient.set(key, recent);
+  if (recentByClient.size > 5000) {
+    for (const [client, times] of recentByClient) {
+      if (now - times[times.length - 1] >= RATE_WINDOW_MS) {
+        recentByClient.delete(client);
+      }
+    }
+  }
+  return 0;
 }
 
 // Reads the body incrementally so an oversized upload is cut off instead of buffered in memory.
