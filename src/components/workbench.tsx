@@ -58,6 +58,11 @@ type View = "pdf" | "text" | "markdown";
 type Pane = "source" | "preview";
 type Build = { blob: Blob; data: ArrayBuffer; ms: number; cached: boolean; hash: string };
 type Failure = CompileIssue & { log: string };
+type Quota = { remaining: number; limit: number };
+type LimitNotice = { message: string; contact: string | null };
+// "auto" follows typing, "force" is an explicit compile, "cache" only shows a build that needs
+// no server compile (memory, browser storage, or the static starter PDF).
+type CompileMode = "auto" | "force" | "cache";
 
 const KEYS = {
   source: "lv:source",
@@ -107,6 +112,19 @@ async function requestPdf(source: string, signal: AbortSignal) {
   return { response, cached: response.headers.get("x-compile-cache") === "hit", store: true };
 }
 
+function utcDay() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+class LimitError extends Error {
+  constructor(
+    message: string,
+    readonly contact: string | null,
+  ) {
+    super(message);
+  }
+}
+
 class CompileError extends Error {
   constructor(
     message: string,
@@ -131,15 +149,20 @@ export function Workbench() {
   const buildCache = useRef(new Map<string, Build>());
   const autoCompileRef = useRef(true);
   const compileWhenVisible = useRef(false);
+  // Once the server says today's allowance is spent, stop asking it until the UTC day changes.
+  const limitDay = useRef("");
+  const limitNotice = useRef<LimitNotice | null>(null);
 
   const [fileName, setFileName] = useState(DEFAULT_FILE);
   const [view, setView] = useState<View>("pdf");
   const [pane, setPane] = useState<Pane>("source");
-  const [autoCompile, setAutoCompile] = useState(true);
+  const [autoCompile, setAutoCompile] = useState(false);
   const [snapshot, setSnapshot] = useState("");
   const [compiling, setCompiling] = useState(false);
   const [build, setBuild] = useState<Build | null>(null);
   const [failure, setFailure] = useState<Failure | null>(null);
+  const [quota, setQuota] = useState<Quota | null>(null);
+  const [limit, setLimit] = useState<LimitNotice | null>(null);
   const [pages, setPages] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [problemsOpen, setProblemsOpen] = useState(false);
@@ -148,9 +171,9 @@ export function Workbench() {
   const [dragging, setDragging] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  const compile = useCallback(async (source: string, force = false) => {
+  const compile = useCallback(async (source: string, mode: CompileMode = "auto") => {
     const hash = hashString(source);
-    if (!force && hash === requestedHash.current) {
+    if (mode === "auto" && hash === requestedHash.current) {
       return;
     }
     requestedHash.current = hash;
@@ -163,6 +186,7 @@ export function Workbench() {
       buildCache.current.set(hash, cached);
       setBuild({ ...cached, cached: true, ms: 0 });
       setFailure(null);
+      setLimit(null);
       setCompiling(false);
       return;
     }
@@ -178,9 +202,37 @@ export function Workbench() {
       let blob = await loadStoredBuild(hash);
       let fromCache = blob !== null;
       if (!blob) {
+        const needsServer = source !== starterLatex;
+        if (needsServer && mode === "cache") {
+          // Nothing cached for this source; wait for the person to press Compile.
+          requestedHash.current = "";
+          if (run === compileRun.current) {
+            setCompiling(false);
+          }
+          return;
+        }
+        if (needsServer && limitDay.current === utcDay() && limitNotice.current) {
+          throw new LimitError(limitNotice.current.message, limitNotice.current.contact);
+        }
+
         const { response, cached: hit, store } = await requestPdf(source, controller.signal);
+        const remaining = Number(response.headers.get("x-compile-remaining") ?? NaN);
+        const allowance = Number(response.headers.get("x-compile-limit") ?? NaN);
+        if (Number.isFinite(remaining) && Number.isFinite(allowance)) {
+          setQuota({ remaining, limit: allowance });
+        }
         if (!response.ok) {
-          const body = (await response.json().catch(() => ({}))) as { error?: string; log?: string };
+          const body = (await response.json().catch(() => ({}))) as {
+            error?: string;
+            log?: string;
+            code?: string;
+            contact?: string;
+          };
+          if (body.code === "daily_limit") {
+            limitDay.current = utcDay();
+            limitNotice.current = { message: body.error ?? "Daily compile limit reached.", contact: body.contact ?? null };
+            throw new LimitError(limitNotice.current.message, limitNotice.current.contact);
+          }
           throw new CompileError(body.error ?? "LaTeX compilation failed.", body.log ?? "");
         }
         blob = await response.blob();
@@ -208,12 +260,17 @@ export function Workbench() {
       }
       setBuild(next);
       setFailure(null);
+      setLimit(null);
       setShowLog(false);
     } catch (error) {
       if (run !== compileRun.current || controller.signal.aborted) {
         return;
       }
       requestedHash.current = "";
+      if (error instanceof LimitError) {
+        setLimit({ message: error.message, contact: error.contact });
+        return;
+      }
       const log =
         error instanceof CompileError
           ? [error.message, error.log].filter(Boolean).join("\n\n")
@@ -234,7 +291,7 @@ export function Workbench() {
       setSnapshot(source);
       writeStored(KEYS.source, source === starterLatex ? null : source);
       if (force) {
-        void compile(source, true);
+        void compile(source, "force");
       } else if (autoCompileRef.current && isCompilable(source)) {
         // A background tab compiles once when it is shown again, not on every change.
         if (document.visibilityState === "hidden") {
@@ -257,7 +314,8 @@ export function Workbench() {
   useEffect(() => {
     const storedView = readStored(KEYS.view);
     const storedSplit = Number(readStored(KEYS.split));
-    const storedAuto = readStored(KEYS.auto) !== "off";
+    // Each compile spends from a small daily allowance, so building on every pause is opt-in.
+    const storedAuto = readStored(KEYS.auto) === "on";
     autoCompileRef.current = storedAuto;
     if (storedSplit >= 20 && storedSplit <= 80) {
       workspaceRef.current?.style.setProperty("--split", `${storedSplit}%`);
@@ -267,9 +325,16 @@ export function Workbench() {
     setView(storedView === "text" || storedView === "markdown" ? storedView : "pdf");
     setAutoCompile(storedAuto);
     /* eslint-enable react-hooks/set-state-in-effect */
-    flushSource(true);
+    if (storedAuto) {
+      flushSource(true);
+    } else {
+      // Show the cached or static PDF for the restored source without spending a compile.
+      const source = editorRef.current?.getValue() ?? "";
+      setSnapshot(source);
+      void compile(source, "cache");
+    }
     void loadPdfJs().catch(() => undefined);
-  }, [flushSource]);
+  }, [compile, flushSource]);
 
   useEffect(() => {
     const onVisibilityChange = () => {
@@ -378,7 +443,7 @@ export function Workbench() {
     const next = !autoCompileRef.current;
     autoCompileRef.current = next;
     setAutoCompile(next);
-    writeStored(KEYS.auto, next ? null : "off");
+    writeStored(KEYS.auto, next ? "on" : null);
     if (next) {
       flushSource();
     }
@@ -861,7 +926,20 @@ export function Workbench() {
 
           <div className="preview-body">
             <div className={`progress ${compiling ? "is-active" : ""}`} aria-hidden="true" />
-            {view === "pdf" ? (
+            {view === "pdf" && limit && !build ? (
+              <div className="empty-state">
+                <div className="empty-icon">
+                  <CircleAlert size={18} />
+                </div>
+                <h2>Daily compile limit reached</h2>
+                <p>{limit.message}</p>
+                {limit.contact ? (
+                  <a className="button" href={`mailto:${limit.contact}?subject=${encodeURIComponent("More LaTeX Viewer compiles")}`}>
+                    Ask for more compiles
+                  </a>
+                ) : null}
+              </div>
+            ) : view === "pdf" ? (
               build || !failure ? (
                 <>
                   <PdfViewer
@@ -871,7 +949,20 @@ export function Workbench() {
                     onLoaded={handlePdfLoaded}
                     onError={handlePdfError}
                   />
-                  {failure && build ? (
+                  {limit && build ? (
+                    <div className="stale-banner" role="status">
+                      <CircleAlert size={14} aria-hidden="true" />
+                      <span>Daily compile limit reached. Showing the last build.</span>
+                      {limit.contact ? (
+                        <a
+                          className="stale-link"
+                          href={`mailto:${limit.contact}?subject=${encodeURIComponent("More LaTeX Viewer compiles")}`}
+                        >
+                          Ask for more
+                        </a>
+                      ) : null}
+                    </div>
+                  ) : failure && build ? (
                     <button type="button" className="stale-banner" onClick={revealProblem}>
                       <CircleAlert size={14} aria-hidden="true" />
                       <span>Showing the last successful build.</span>
@@ -906,6 +997,7 @@ export function Workbench() {
         summary={summary}
         words={words}
         autoCompile={autoCompile}
+        quota={limit ? { remaining: 0, limit: quota?.limit ?? 0 } : quota}
         onToggleAuto={toggleAuto}
         onShowProblem={revealProblem}
       />

@@ -17,11 +17,12 @@ type StatusBarProps = {
   summary: BuildSummary;
   words: number;
   autoCompile: boolean;
+  quota: { remaining: number; limit: number } | null;
   onToggleAuto: () => void;
   onShowProblem: () => void;
 };
 
-export function StatusBar({ summary, words, autoCompile, onToggleAuto, onShowProblem }: StatusBarProps) {
+export function StatusBar({ summary, words, autoCompile, quota, onToggleAuto, onShowProblem }: StatusBarProps) {
   const cursor = useSyncExternalStore(cursorStore.subscribe, cursorStore.get, cursorStore.get);
 
   return (
@@ -50,6 +51,11 @@ export function StatusBar({ summary, words, autoCompile, onToggleAuto, onShowPro
           Ln {cursor.line}, Col {cursor.column}
           {cursor.selected ? ` (${cursor.selected.toLocaleString()} selected)` : ""}
         </span>
+        {quota ? (
+          <span className="status-item" title="Compiles left today. Cached and repeated builds are free.">
+            {quota.remaining > 0 ? `${quota.remaining}${quota.limit ? `/${quota.limit}` : ""} compiles left today` : "No compiles left today"}
+          </span>
+        ) : null}
         <span className="status-item hide-sm">{words.toLocaleString()} words</span>
         <span className="status-item hide-sm">{cursor.chars.toLocaleString()} chars</span>
         <button
@@ -57,7 +63,7 @@ export function StatusBar({ summary, words, autoCompile, onToggleAuto, onShowPro
           className="status-item status-toggle"
           onClick={onToggleAuto}
           aria-pressed={autoCompile}
-          title="Rebuild the PDF automatically as you type"
+          title="Rebuild the PDF automatically as you type. Each rebuild spends one of today's compiles."
         >
           <span className={`status-switch ${autoCompile ? "is-on" : ""}`} aria-hidden="true" />
           Auto

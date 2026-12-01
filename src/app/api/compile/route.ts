@@ -1,4 +1,6 @@
-import { compileLatex } from "@/lib/server/tectonic";
+import { takeCompile, type QuotaDecision } from "@/lib/server/quota";
+import { compileLatex, type CompileResult } from "@/lib/server/tectonic";
+import { siteConfig } from "@/lib/site";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -22,72 +24,118 @@ const RATE_LIMIT = 20;
 const recentByClient = new Map<string, number[]>();
 
 export async function POST(request: Request) {
+  const identity = readIdentity(request);
+  const ip = clientKey(request);
+
+  // Every response carries the anonymous id cookie, so the daily allowance follows the browser.
+  const reply = (body: Uint8Array<ArrayBuffer> | object, status: number, headers: Record<string, string> = {}) => {
+    const merged = new Headers({ "Cache-Control": "no-store", ...headers });
+    if (identity.isNew) {
+      merged.append("Set-Cookie", identityCookie(identity.id, request));
+    }
+    return body instanceof Uint8Array
+      ? new Response(body, { status, headers: merged })
+      : Response.json(body, { status, headers: merged });
+  };
+
   // Browsers tag cross-site requests; block them so another origin cannot use this as a free
   // compile backend through a visitor's browser. Same-origin, same-site, and non-browser clients
   // (which omit the header) are allowed.
   if (request.headers.get("sec-fetch-site") === "cross-site") {
-    return Response.json(
-      { error: "Cross-site requests are not allowed." },
-      { status: 403, headers: { "Cache-Control": "no-store" } },
-    );
+    return reply({ error: "Cross-site requests are not allowed." }, 403);
   }
 
-  const retryAfter = rateLimit(clientKey(request));
+  const retryAfter = rateLimit(ip);
   if (retryAfter > 0) {
-    return Response.json(
-      { error: "Too many compiles in a short time. Wait a few seconds and try again." },
-      { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": String(retryAfter) } },
-    );
+    return reply({ error: "Too many compiles in a short time. Wait a few seconds and try again." }, 429, {
+      "Retry-After": String(retryAfter),
+    });
   }
 
   if (inFlight >= MAX_CONCURRENT) {
-    return Response.json(
-      { error: "The compiler is busy. Try again in a moment." },
-      { status: 503, headers: { "Cache-Control": "no-store", "Retry-After": "2" } },
-    );
+    return reply({ error: "The compiler is busy. Try again in a moment." }, 503, { "Retry-After": "2" });
   }
 
   inFlight += 1;
   try {
     const body = await readBody(request);
     if (body === null) {
-      return Response.json(
-        { error: "Request body is larger than the 1 MB limit." },
-        { status: 413, headers: { "Cache-Control": "no-store" } },
-      );
+      return reply({ error: "Request body is larger than the 1 MB limit." }, 413);
     }
     const source = readSource(body, request.headers.get("content-type") ?? "");
     const startedAt = performance.now();
+
+    // Only a compile that actually starts Tectonic spends from the daily allowance.
+    let quota: QuotaDecision | null = null;
+    const spendQuota = async () => {
+      quota = await takeCompile(identity.id, ip);
+      return quota.allowed ? null : DAILY_LIMIT_REACHED;
+    };
+
     // The editor aborts a request when newer text replaces it; passing the signal lets the
     // compiler be killed instead of finishing a PDF nobody will see.
-    const result = await compileLatex(source, request.signal);
+    const result = await compileLatex(source, request.signal, spendQuota);
     const duration = Math.round(performance.now() - startedAt);
+    const decided = quota as QuotaDecision | null;
+    const quotaHeaders: Record<string, string> = decided
+      ? { "X-Compile-Remaining": String(decided.remaining), "X-Compile-Limit": String(decided.limit) }
+      : {};
 
-    if (!result.ok) {
-      return Response.json(
-        { error: result.error, log: result.log },
-        { status: result.status, headers: { "Cache-Control": "no-store", "Server-Timing": `compile;dur=${duration}` } },
+    if (result === DAILY_LIMIT_REACHED && decided) {
+      return reply(
+        {
+          error: `You have used all ${decided.limit} compiles for today. The allowance resets at midnight UTC.`,
+          code: "daily_limit",
+          limit: decided.limit,
+          contact: siteConfig.contactEmail,
+        },
+        429,
+        { ...quotaHeaders, "Retry-After": String(decided.resetSeconds) },
       );
     }
 
-    return new Response(new Uint8Array(result.pdf), {
-      headers: {
-        "Cache-Control": "no-store",
-        "Content-Type": "application/pdf",
-        "Content-Disposition": 'inline; filename="document.pdf"',
-        "X-Content-Type-Options": "nosniff",
+    if (!result.ok) {
+      return reply({ error: result.error, log: result.log }, result.status, {
+        ...quotaHeaders,
         "Server-Timing": `compile;dur=${duration}`,
-        "X-Compile-Cache": result.cached ? "hit" : "miss",
-      },
+      });
+    }
+
+    return reply(new Uint8Array(result.pdf), 200, {
+      ...quotaHeaders,
+      "Content-Type": "application/pdf",
+      "Content-Disposition": 'inline; filename="document.pdf"',
+      "X-Content-Type-Options": "nosniff",
+      "Server-Timing": `compile;dur=${duration}`,
+      "X-Compile-Cache": result.cached ? "hit" : "miss",
     });
   } finally {
     inFlight -= 1;
   }
 }
 
+const DAILY_LIMIT_REACHED: CompileResult = { ok: false, status: 429, error: "Daily compile limit reached." };
+
+const ID_COOKIE = "lv_id";
+const ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// An anonymous random id: it names a browser for the daily count and carries nothing else.
+function readIdentity(request: Request) {
+  const cookie = request.headers.get("cookie") ?? "";
+  const match = new RegExp(`(?:^|;\\s*)${ID_COOKIE}=([^;]+)`).exec(cookie);
+  const existing = match?.[1];
+  return existing && ID_PATTERN.test(existing) ? { id: existing, isNew: false } : { id: crypto.randomUUID(), isNew: true };
+}
+
+function identityCookie(id: string, request: Request) {
+  const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+  return `${ID_COOKIE}=${id}; Path=/api; Max-Age=31536000; HttpOnly; SameSite=Lax${secure}`;
+}
+
+// Vercel sets both headers from the connecting address, so clients cannot choose their own.
 function clientKey(request: Request) {
   const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-  return forwarded || request.headers.get("x-real-ip") || "unknown";
+  return request.headers.get("x-real-ip") || forwarded || "unknown";
 }
 
 // Sliding-window counter kept in memory. It is per instance, which is enough to stop one client

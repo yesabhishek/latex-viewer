@@ -22,6 +22,10 @@ export type CompileResult =
   | { ok: true; pdf: Buffer; cached: boolean }
   | { ok: false; status: number; error: string; log?: string };
 
+// Runs only when a new Tectonic process is about to start: not for cached PDFs or for a request
+// that joins an identical build already running. Returning a result rejects the compile.
+export type BeforeRun = () => Promise<CompileResult | null>;
+
 const CANCELLED: CompileResult = { ok: false, status: 499, error: "Compilation was cancelled." };
 
 // Warm instances keep recent PDFs so repeated or reverted sources return instantly.
@@ -78,7 +82,7 @@ function seedCompilerCache() {
   return cacheSeed;
 }
 
-export async function compileLatex(source: string, signal?: AbortSignal): Promise<CompileResult> {
+export async function compileLatex(source: string, signal?: AbortSignal, beforeRun?: BeforeRun): Promise<CompileResult> {
   if (!source.trim()) {
     return { ok: false, status: 400, error: "No LaTeX source was provided." };
   }
@@ -107,6 +111,16 @@ export async function compileLatex(source: string, signal?: AbortSignal): Promis
   }
 
   let job = inflight.get(key);
+  if (!job && beforeRun) {
+    const rejection = await beforeRun();
+    if (rejection) {
+      return rejection;
+    }
+    if (signal?.aborted) {
+      return CANCELLED;
+    }
+    job = inflight.get(key);
+  }
   if (!job) {
     const controller = new AbortController();
     const created: Job = {

@@ -6,6 +6,8 @@ export const siteConfig = {
   url: "https://latex-viewer-alpha.vercel.app",
   repo: "https://github.com/yesabhishek/latex-viewer",
   author: { name: "Abhishek Choudhury", url: "https://github.com/yesabhishek" },
+  // Shown when someone reaches the daily compile limit and wants more.
+  contactEmail: "choudhuryabhishek76@gmail.com",
   keywords: [
     "LaTeX viewer",
     "online LaTeX editor",

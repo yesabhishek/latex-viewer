@@ -10,8 +10,8 @@ export const starterLatex = String.raw`\documentclass[11pt]{article}
 \maketitle
 
 \section{Hello}
-Write on the left. The PDF on the right rebuilds a moment after you stop typing.
-Press \textbf{Cmd+S} to compile right away, or \textbf{Cmd+K} for every command.
+Write on the left, then press \textbf{Cmd+S} (or Compile) to rebuild the PDF on
+the right. Press \textbf{Cmd+K} for every command.
 
 Inline math works: \( e^{i\pi} + 1 = 0 \).
 
