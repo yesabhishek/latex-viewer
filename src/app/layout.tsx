@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { GeistMono } from "geist/font/mono";
 import { GeistSans } from "geist/font/sans";
 
+import { isSelfHosted } from "@/lib/deployment";
 import { siteConfig } from "@/lib/site";
 
 import "./globals.css";
@@ -15,11 +16,14 @@ export const metadata: Metadata = {
   authors: [siteConfig.author],
   creator: siteConfig.author.name,
   alternates: { canonical: "/" },
-  robots: {
-    index: true,
-    follow: true,
-    googleBot: { index: true, follow: true, "max-image-preview": "large" },
-  },
+  // A self-hosted instance is private to whoever runs it.
+  robots: isSelfHosted
+    ? { index: false, follow: false }
+    : {
+        index: true,
+        follow: true,
+        googleBot: { index: true, follow: true, "max-image-preview": "large" },
+      },
   openGraph: {
     type: "website",
     url: "/",

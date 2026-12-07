@@ -1,0 +1,26 @@
+# Run LaTeX Viewer on your own machine:
+#
+#   docker compose up -d
+#
+# Then open http://localhost:3000. Stop it with `docker compose down`.
+
+services:
+  latex-viewer:
+    build: .
+    image: latex-viewer:local
+    restart: unless-stopped
+    ports:
+      # Reachable only from this computer. To share it on your network, use "3000:3000" and put it
+      # behind a reverse proxy with authentication: anyone who can reach it can run compiles.
+      - "127.0.0.1:3000:3000"
+    environment:
+      # Optional tuning; these are the self-hosted defaults.
+      COMPILE_CONCURRENCY: "4"
+      COMPILE_TIMEOUT_SECONDS: "25"
+      COMPILE_RATE_LIMIT_PER_MINUTE: "60"
+    volumes:
+      # Keeps TeX packages downloaded after the first run across restarts and upgrades.
+      - tectonic-cache:/app/.cache
+
+volumes:
+  tectonic-cache:

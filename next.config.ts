@@ -1,6 +1,9 @@
 import type { NextConfig } from "next";
 
 const isDev = process.env.NODE_ENV === "development";
+const selfHosted = ["1", "true", "yes"].includes((process.env.SELF_HOSTED ?? "").toLowerCase());
+// The Docker image runs Next's standalone server; Vercel builds ignore this.
+const standalone = process.env.NEXT_OUTPUT === "standalone";
 
 // Strict in production; development adds what HMR and React Refresh need (eval, websockets).
 // 'unsafe-inline' scripts cover Next's hydration bootstrap and the inline theme/JSON-LD tags;
@@ -23,11 +26,19 @@ const contentSecurityPolicy = [
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
+  env: { NEXT_PUBLIC_SELF_HOSTED: selfHosted ? "true" : "false" },
+  ...(standalone ? { output: "standalone" as const } : {}),
   // Resolved at runtime from node_modules so its optional platform binaries stay untouched.
   serverExternalPackages: ["node-latex-compiler"],
-  outputFileTracingIncludes: {
-    "/api/compile": ["./vendor/bin/**", "./node_modules/.cache/tectonic/**"],
-  },
+  // The Vercel function bundles the compiler and its warm cache. The Docker image copies them in
+  // itself, so its standalone output stays lean.
+  ...(standalone
+    ? {}
+    : {
+        outputFileTracingIncludes: {
+          "/api/compile": ["./vendor/bin/**", "./node_modules/.cache/tectonic/**"],
+        },
+      }),
   outputFileTracingExcludes: {
     "/api/compile": ["./node_modules/@node-latex-compiler/**"],
   },

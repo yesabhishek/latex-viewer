@@ -14,7 +14,8 @@ import { normalizeSourceForCompiler } from "./shims";
 const MAX_SOURCE_BYTES = 512 * 1024;
 // Every second here is billed CPU. A real document finishes in a few seconds once the package
 // cache is warm, so anything this slow is almost always a runaway macro loop.
-const COMPILE_TIMEOUT_MS = 25_000;
+// Self-hosted instances can allow more with COMPILE_TIMEOUT_SECONDS.
+const COMPILE_TIMEOUT_MS = (Number.parseInt(process.env.COMPILE_TIMEOUT_SECONDS ?? "", 10) || 25) * 1000;
 const CACHE_MAX_ENTRIES = 24;
 const CACHE_MAX_BYTES = 48 * 1024 * 1024;
 

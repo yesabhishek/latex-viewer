@@ -23,7 +23,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "selfhost": "node scripts/selfhost.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",

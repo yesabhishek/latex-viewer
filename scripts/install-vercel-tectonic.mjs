@@ -4,8 +4,18 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 
-const TECTONIC_URL =
-  "https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%400.16.9/tectonic-0.16.9-x86_64-unknown-linux-musl.tar.gz";
+// Installs a static Linux Tectonic build into vendor/bin. Used by the Vercel build, the Docker
+// image, and `npm run selfhost` on Linux. macOS and Windows get a binary from node-latex-compiler.
+const TECTONIC_VERSION = "0.16.9";
+const TECTONIC_TARGETS = { x64: "x86_64-unknown-linux-musl", arm64: "aarch64-unknown-linux-musl" };
+
+const target = TECTONIC_TARGETS[process.arch];
+if (!target) {
+  console.error(`No prebuilt Tectonic for linux/${process.arch}. Install Tectonic yourself and set TECTONIC_PATH.`);
+  process.exit(1);
+}
+
+const TECTONIC_URL = `https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%40${TECTONIC_VERSION}/tectonic-${TECTONIC_VERSION}-${target}.tar.gz`;
 
 const rootDir = process.cwd();
 const vendorBinDir = path.join(rootDir, "vendor", "bin");

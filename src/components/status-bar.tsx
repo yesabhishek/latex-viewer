@@ -4,6 +4,8 @@ import { useSyncExternalStore } from "react";
 
 import type { CursorInfo } from "@/components/latex-editor";
 import { createStore, formatDuration } from "@/lib/client";
+import { isSelfHosted } from "@/lib/deployment";
+import { siteConfig } from "@/lib/site";
 
 export const cursorStore = createStore<CursorInfo>({ line: 1, column: 1, selected: 0, chars: 0, lines: 1 });
 
@@ -18,11 +20,12 @@ type StatusBarProps = {
   words: number;
   autoCompile: boolean;
   quota: { remaining: number; limit: number } | null;
+  plan: "free" | "pro";
   onToggleAuto: () => void;
   onShowProblem: () => void;
 };
 
-export function StatusBar({ summary, words, autoCompile, quota, onToggleAuto, onShowProblem }: StatusBarProps) {
+export function StatusBar({ summary, words, autoCompile, quota, plan, onToggleAuto, onShowProblem }: StatusBarProps) {
   const cursor = useSyncExternalStore(cursorStore.subscribe, cursorStore.get, cursorStore.get);
 
   return (
@@ -44,6 +47,22 @@ export function StatusBar({ summary, words, autoCompile, quota, onToggleAuto, on
                     summary.pages ? ` · ${summary.pages} ${summary.pages === 1 ? "page" : "pages"}` : ""
                   }`}
           </span>
+        )}
+        {isSelfHosted ? null : (
+          <nav className="status-links hide-sm" aria-label="Site">
+            <a className="status-item" href="/pricing">
+              Pricing
+            </a>
+            <a className="status-item" href="/privacy">
+              Privacy
+            </a>
+            <a className="status-item" href="/terms">
+              Terms
+            </a>
+            <a className="status-item" href="/contact">
+              Contact
+            </a>
+          </nav>
         )}
       </div>
       <div className="status-group">
@@ -68,7 +87,19 @@ export function StatusBar({ summary, words, autoCompile, quota, onToggleAuto, on
           <span className={`status-switch ${autoCompile ? "is-on" : ""}`} aria-hidden="true" />
           Auto
         </button>
-        <span className="status-item hide-sm">Tectonic</span>
+        {isSelfHosted ? (
+          <a className="status-item hide-sm" href={siteConfig.repo} target="_blank" rel="noopener noreferrer" title="Running on your own machine">
+            Self-hosted
+          </a>
+        ) : plan === "pro" ? (
+          <a className="status-item status-plan is-pro" href="/activate" title="Pro is on in this browser. Manage your license.">
+            Pro
+          </a>
+        ) : (
+          <a className="status-item status-plan" href="/pricing" title="Pro: more compiles every day, from $5 a month">
+            Upgrade
+          </a>
+        )}
       </div>
     </footer>
   );

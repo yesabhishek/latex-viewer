@@ -24,6 +24,13 @@ LaTeX Viewer helps students, researchers, engineers, and technical writers previ
 - Plain text and Markdown views with one-click copy.
 - Command palette, keyboard shortcuts, light and dark themes, and a phone layout.
 
+## Pricing
+
+- Free: 10 compiles a day, every feature included, no account needed.
+- Pro: $5 a month or $39 a year for 100 compiles a day. Payments by Dodo Payments (merchant of record).
+- Self-host: free and open source (MIT), with Docker or Node.js, no daily limits. Guide: https://latex-viewer-alpha.vercel.app/self-host
+- Details: https://latex-viewer-alpha.vercel.app/pricing
+
 ## API
 
 - POST /api/compile with a JSON body { "source": "<LaTeX>" } returns the compiled PDF, or JSON with "error" and "log" when compilation fails.

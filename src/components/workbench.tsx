@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   Check,
   ChevronDown,
@@ -21,6 +22,8 @@ import {
   RotateCcw,
   ScrollText,
   Search,
+  Shield,
+  Sparkles,
   Sun,
   TextSearch,
   X,
@@ -52,6 +55,7 @@ import {
   starterLatex,
   type CompileIssue,
 } from "@/lib/latex";
+import { isSelfHosted } from "@/lib/deployment";
 import { siteConfig } from "@/lib/site";
 
 type View = "pdf" | "text" | "markdown";
@@ -59,7 +63,8 @@ type Pane = "source" | "preview";
 type Build = { blob: Blob; data: ArrayBuffer; ms: number; cached: boolean; hash: string };
 type Failure = CompileIssue & { log: string };
 type Quota = { remaining: number; limit: number };
-type LimitNotice = { message: string; contact: string | null };
+type LimitNotice = { title: string; message: string; action: { label: string; href: string } | null };
+type Plan = "free" | "pro";
 // "auto" follows typing, "force" is an explicit compile, "cache" only shows a build that needs
 // no server compile (memory, browser storage, or the static starter PDF).
 type CompileMode = "auto" | "force" | "cache";
@@ -70,6 +75,8 @@ const KEYS = {
   split: "lv:split",
   view: "lv:view",
   auto: "lv:auto",
+  // Only a hint for the status bar; the server decides the plan from the license cookie.
+  plan: "lv:plan",
 } as const;
 
 const DEFAULT_FILE = "document.tex";
@@ -117,12 +124,21 @@ function utcDay() {
 }
 
 class LimitError extends Error {
-  constructor(
-    message: string,
-    readonly contact: string | null,
-  ) {
-    super(message);
+  constructor(readonly notice: LimitNotice) {
+    super(notice.message);
   }
+}
+
+// Links in the limit notice come from our own API; still, only follow same-site paths and mail.
+function safeAction(action: unknown): LimitNotice["action"] {
+  if (!action || typeof action !== "object") {
+    return null;
+  }
+  const { label, href } = action as { label?: unknown; href?: unknown };
+  if (typeof label !== "string" || typeof href !== "string" || !/^(\/(?!\/)|mailto:)/.test(href)) {
+    return null;
+  }
+  return { label, href };
 }
 
 class CompileError extends Error {
@@ -137,6 +153,7 @@ class CompileError extends Error {
 export function Workbench() {
   const mod = useModKey();
   const theme = useTheme();
+  const router = useRouter();
   const { toasts, notify } = useToasts();
 
   const editorRef = useRef<EditorHandle>(null);
@@ -163,6 +180,7 @@ export function Workbench() {
   const [failure, setFailure] = useState<Failure | null>(null);
   const [quota, setQuota] = useState<Quota | null>(null);
   const [limit, setLimit] = useState<LimitNotice | null>(null);
+  const [plan, setPlan] = useState<Plan>("free");
   const [pages, setPages] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [problemsOpen, setProblemsOpen] = useState(false);
@@ -212,7 +230,7 @@ export function Workbench() {
           return;
         }
         if (needsServer && limitDay.current === utcDay() && limitNotice.current) {
-          throw new LimitError(limitNotice.current.message, limitNotice.current.contact);
+          throw new LimitError(limitNotice.current);
         }
 
         const { response, cached: hit, store } = await requestPdf(source, controller.signal);
@@ -221,17 +239,27 @@ export function Workbench() {
         if (Number.isFinite(remaining) && Number.isFinite(allowance)) {
           setQuota({ remaining, limit: allowance });
         }
+        const servedPlan = response.headers.get("x-compile-plan");
+        if (servedPlan === "free" || servedPlan === "pro") {
+          setPlan(servedPlan);
+          writeStored(KEYS.plan, servedPlan === "pro" ? "pro" : null);
+        }
         if (!response.ok) {
           const body = (await response.json().catch(() => ({}))) as {
             error?: string;
             log?: string;
             code?: string;
-            contact?: string;
+            title?: string;
+            action?: unknown;
           };
           if (body.code === "daily_limit") {
             limitDay.current = utcDay();
-            limitNotice.current = { message: body.error ?? "Daily compile limit reached.", contact: body.contact ?? null };
-            throw new LimitError(limitNotice.current.message, limitNotice.current.contact);
+            limitNotice.current = {
+              title: body.title ?? "Daily compile limit reached",
+              message: body.error ?? "Daily compile limit reached.",
+              action: safeAction(body.action),
+            };
+            throw new LimitError(limitNotice.current);
           }
           throw new CompileError(body.error ?? "LaTeX compilation failed.", body.log ?? "");
         }
@@ -268,7 +296,7 @@ export function Workbench() {
       }
       requestedHash.current = "";
       if (error instanceof LimitError) {
-        setLimit({ message: error.message, contact: error.contact });
+        setLimit(error.notice);
         return;
       }
       const log =
@@ -322,6 +350,7 @@ export function Workbench() {
     }
     /* eslint-disable react-hooks/set-state-in-effect -- syncing from localStorage after hydration */
     setFileName(readStored(KEYS.file) ?? DEFAULT_FILE);
+    setPlan(readStored(KEYS.plan) === "pro" ? "pro" : "free");
     setView(storedView === "text" || storedView === "markdown" ? storedView : "pdf");
     setAutoCompile(storedAuto);
     /* eslint-enable react-hooks/set-state-in-effect */
@@ -689,6 +718,26 @@ export function Workbench() {
         keywords: "fit width 100",
         run: () => setZoom(1),
       },
+      ...(isSelfHosted
+        ? []
+        : [
+            {
+              id: "pricing",
+              group: "Account",
+              label: plan === "pro" ? "Manage Pro license" : "Upgrade to Pro",
+              icon: <Sparkles size={iconSize} />,
+              keywords: "pricing plan subscription billing license pro upgrade",
+              run: () => router.push(plan === "pro" ? "/activate" : "/pricing"),
+            },
+            {
+              id: "privacy",
+              group: "Account",
+              label: "Privacy policy",
+              icon: <Shield size={iconSize} />,
+              keywords: "data terms legal refund",
+              run: () => router.push("/privacy"),
+            },
+          ]),
       {
         id: "theme-toggle",
         group: "Appearance",
@@ -716,7 +765,9 @@ export function Workbench() {
     flushSource,
     mod,
     openPdf,
+    plan,
     restoreSample,
+    router,
     revealProblem,
     stepZoom,
     theme,
@@ -931,11 +982,11 @@ export function Workbench() {
                 <div className="empty-icon">
                   <CircleAlert size={18} />
                 </div>
-                <h2>Daily compile limit reached</h2>
+                <h2>{limit.title}</h2>
                 <p>{limit.message}</p>
-                {limit.contact ? (
-                  <a className="button" href={`mailto:${limit.contact}?subject=${encodeURIComponent("More LaTeX Viewer compiles")}`}>
-                    Ask for more compiles
+                {limit.action ? (
+                  <a className="button" href={limit.action.href}>
+                    {limit.action.label}
                   </a>
                 ) : null}
               </div>
@@ -952,13 +1003,10 @@ export function Workbench() {
                   {limit && build ? (
                     <div className="stale-banner" role="status">
                       <CircleAlert size={14} aria-hidden="true" />
-                      <span>Daily compile limit reached. Showing the last build.</span>
-                      {limit.contact ? (
-                        <a
-                          className="stale-link"
-                          href={`mailto:${limit.contact}?subject=${encodeURIComponent("More LaTeX Viewer compiles")}`}
-                        >
-                          Ask for more
+                      <span>{limit.title}. Showing the last build.</span>
+                      {limit.action ? (
+                        <a className="stale-link" href={limit.action.href}>
+                          {limit.action.label}
                         </a>
                       ) : null}
                     </div>
@@ -998,6 +1046,7 @@ export function Workbench() {
         words={words}
         autoCompile={autoCompile}
         quota={limit ? { remaining: 0, limit: quota?.limit ?? 0 } : quota}
+        plan={plan}
         onToggleAuto={toggleAuto}
         onShowProblem={revealProblem}
       />

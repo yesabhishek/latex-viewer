@@ -1,4 +1,7 @@
-import { takeCompile, type QuotaDecision } from "@/lib/server/quota";
+import { isSelfHosted } from "@/lib/deployment";
+import { LIMITS } from "@/lib/plans";
+import { checkLicense, licenseCookie, readLicenseCookie } from "@/lib/server/license";
+import { takeCompile, type QuotaDecision, type QuotaSubject } from "@/lib/server/quota";
 import { compileLatex, type CompileResult } from "@/lib/server/tectonic";
 import { siteConfig } from "@/lib/site";
 
@@ -13,25 +16,29 @@ const MAX_BODY_BYTES = 1024 * 1024;
 
 // Compilation is CPU-bound and a Hobby function has one vCPU, so parallel builds only slow each
 // other down while the instance bills wall time. Two at once is the useful ceiling; a burst beyond
-// that fails fast with 503 instead of piling up.
-const MAX_CONCURRENT = 2;
+// that fails fast with 503 instead of piling up. A self-hosted machine usually has more cores.
+const MAX_CONCURRENT = positiveInt(process.env.COMPILE_CONCURRENCY, isSelfHosted ? 4 : 2);
 let inFlight = 0;
 
 // Per-client budget. The editor sends at most one build per pause in typing, so a person stays
 // far below this; a script hammering the endpoint does not.
 const RATE_WINDOW_MS = 60_000;
-const RATE_LIMIT = 20;
+const RATE_LIMIT = positiveInt(process.env.COMPILE_RATE_LIMIT_PER_MINUTE, isSelfHosted ? 60 : 20);
 const recentByClient = new Map<string, number[]>();
 
 export async function POST(request: Request) {
   const identity = readIdentity(request);
   const ip = clientKey(request);
+  let dropLicense = false;
 
   // Every response carries the anonymous id cookie, so the daily allowance follows the browser.
   const reply = (body: Uint8Array<ArrayBuffer> | object, status: number, headers: Record<string, string> = {}) => {
     const merged = new Headers({ "Cache-Control": "no-store", ...headers });
-    if (identity.isNew) {
+    if (identity.isNew && !isSelfHosted) {
       merged.append("Set-Cookie", identityCookie(identity.id, request));
+    }
+    if (dropLicense) {
+      merged.append("Set-Cookie", licenseCookie(null, request));
     }
     return body instanceof Uint8Array
       ? new Response(body, { status, headers: merged })
@@ -65,11 +72,29 @@ export async function POST(request: Request) {
     const source = readSource(body, request.headers.get("content-type") ?? "");
     const startedAt = performance.now();
 
-    // Only a compile that actually starts Tectonic spends from the daily allowance.
+    // Only a compile that actually starts Tectonic spends from the daily allowance, so the
+    // license check (cached, and rarely a network call) waits until one is about to run.
     let quota: QuotaDecision | null = null;
+    // A self-hosted instance has no daily allowance: the only limit is the machine.
     const spendQuota = async () => {
-      quota = await takeCompile(identity.id, ip);
+      if (isSelfHosted) {
+        return null;
+      }
+      const subject = await quotaSubject();
+      quota = await takeCompile(subject);
       return quota.allowed ? null : DAILY_LIMIT_REACHED;
+    };
+    const quotaSubject = async (): Promise<QuotaSubject> => {
+      const licenseKey = readLicenseCookie(request);
+      if (licenseKey) {
+        const status = await checkLicense(licenseKey);
+        if (status !== "invalid") {
+          return { plan: "pro", licenseKey };
+        }
+        // The subscription ended: compile on the free plan and forget the key.
+        dropLicense = true;
+      }
+      return { plan: "free", userId: identity.id, ip };
     };
 
     // The editor aborts a request when newer text replaces it; passing the signal lets the
@@ -78,20 +103,18 @@ export async function POST(request: Request) {
     const duration = Math.round(performance.now() - startedAt);
     const decided = quota as QuotaDecision | null;
     const quotaHeaders: Record<string, string> = decided
-      ? { "X-Compile-Remaining": String(decided.remaining), "X-Compile-Limit": String(decided.limit) }
+      ? {
+          "X-Compile-Remaining": String(decided.remaining),
+          "X-Compile-Limit": String(decided.limit),
+          "X-Compile-Plan": decided.plan,
+        }
       : {};
 
     if (result === DAILY_LIMIT_REACHED && decided) {
-      return reply(
-        {
-          error: `You have used all ${decided.limit} compiles for today. The allowance resets at midnight UTC.`,
-          code: "daily_limit",
-          limit: decided.limit,
-          contact: siteConfig.contactEmail,
-        },
-        429,
-        { ...quotaHeaders, "Retry-After": String(decided.resetSeconds) },
-      );
+      return reply({ ...limitMessage(decided), code: "daily_limit", plan: decided.plan, limit: decided.limit }, 429, {
+        ...quotaHeaders,
+        "Retry-After": String(decided.resetSeconds),
+      });
     }
 
     if (!result.ok) {
@@ -115,6 +138,30 @@ export async function POST(request: Request) {
 }
 
 const DAILY_LIMIT_REACHED: CompileResult = { ok: false, status: 429, error: "Daily compile limit reached." };
+
+// What the preview says at the limit, and where its button goes.
+function limitMessage(quota: QuotaDecision): { error: string; title: string; action: { label: string; href: string } } {
+  const resets = "The allowance resets at midnight UTC.";
+  if (quota.plan === "pro") {
+    return {
+      title: "Daily compile limit reached",
+      error: `This license key has used all ${quota.limit} compiles for today. ${resets}`,
+      action: { label: "Contact support", href: `mailto:${siteConfig.contactEmail}?subject=${encodeURIComponent("LaTeX Viewer Pro limit")}` },
+    };
+  }
+  if (quota.exhausted === "pool") {
+    return {
+      title: "Free compiles are used up for today",
+      error: `The free plan shares a daily allowance across everyone, and today's is spent. ${resets} Pro compiles are not affected.`,
+      action: { label: "See Pro", href: "/pricing" },
+    };
+  }
+  return {
+    title: "Daily compile limit reached",
+    error: `You have used all ${quota.limit} free compiles for today. ${resets} Pro includes ${LIMITS.pro} a day.`,
+    action: { label: "Upgrade to Pro", href: "/pricing" },
+  };
+}
 
 const ID_COOKIE = "lv_id";
 const ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -199,4 +246,9 @@ function readSource(body: string, contentType: string) {
   } catch {
     return "";
   }
+}
+
+function positiveInt(value: string | undefined, fallback: number) {
+  const parsed = Number.parseInt(value ?? "", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }

@@ -1,4 +1,5 @@
 import { Workbench } from "@/components/workbench";
+import { PRICES } from "@/lib/plans";
 import { siteConfig } from "@/lib/site";
 
 const structuredData = {
@@ -20,7 +21,11 @@ const structuredData = {
     "Copy clean text or Markdown extracted from LaTeX",
   ],
   isAccessibleForFree: true,
-  offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+  offers: [
+    { "@type": "Offer", name: "Free", price: "0", priceCurrency: "USD" },
+    { "@type": "Offer", name: "Pro (monthly)", price: String(PRICES.monthly.amount), priceCurrency: "USD", url: `${siteConfig.url}/pricing` },
+    { "@type": "Offer", name: "Pro (yearly)", price: String(PRICES.yearly.amount), priceCurrency: "USD", url: `${siteConfig.url}/pricing` },
+  ],
   creator: { "@type": "Person", name: siteConfig.author.name, url: siteConfig.author.url },
   sourceCode: siteConfig.repo,
   softwareVersion: "0.2.0",
